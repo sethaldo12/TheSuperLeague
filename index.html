@@ -911,6 +911,47 @@ function parseTsdb(json) {
   })).sort((a, b) => a.rank - b.rank);
 }
 
+// Order table rows the way Liga Portugal does: points, then the head-to-head
+// mini-table among the tied teams (points, goal difference, goals in those
+// games), then overall goal difference and goals scored. The official rules go
+// on to disciplinary records, which no free feed publishes — so a very deep tie
+// can still sit a place away from the official table. A row's pre-existing rank
+// (e.g. Wikipedia's official ordering) is kept as a late tie-breaker so teams
+// we didn't touch keep their official relative order.
+function rankRows(rows, events) {
+  rows.forEach((r) => { r._sr = r.rank > 0 ? r.rank : null; });
+  const played = (events || []).filter(e =>
+    !isNaN(parseInt(e.intHomeScore, 10)) && !isNaN(parseInt(e.intAwayScore, 10)));
+  const groups = new Map();
+  for (const r of rows) { const g = groups.get(r.points) || []; g.push(r); groups.set(r.points, g); }
+  const h2h = new Map();                    // `${points}|${norm(name)}` -> {p, gd, gf}
+  for (const [pts, g] of groups) {
+    if (g.length < 2) continue;
+    const names = new Set(g.map(r => norm(r.name)));
+    const stat = new Map(g.map(r => [norm(r.name), { p: 0, gd: 0, gf: 0 }]));
+    for (const e of played) {
+      const h = norm(e.strHomeTeam || ""), a = norm(e.strAwayTeam || "");
+      if (!names.has(h) || !names.has(a)) continue;   // only games among the tied teams
+      const hs = parseInt(e.intHomeScore, 10), as = parseInt(e.intAwayScore, 10);
+      const H = stat.get(h), A = stat.get(a);
+      H.p += hs > as ? 3 : hs === as ? 1 : 0; A.p += as > hs ? 3 : hs === as ? 1 : 0;
+      H.gd += hs - as; A.gd += as - hs; H.gf += hs; A.gf += as;
+    }
+    for (const [n, s] of stat) h2h.set(`${pts}|${n}`, s);
+  }
+  const Z = { p: 0, gd: 0, gf: 0 };
+  rows.sort((a, b) => {
+    if (b.points !== a.points) return b.points - a.points;
+    const sa = h2h.get(`${a.points}|${norm(a.name)}`) || Z;
+    const sb = h2h.get(`${b.points}|${norm(b.name)}`) || Z;
+    return (sb.p - sa.p) || (sb.gd - sa.gd) || (sb.gf - sa.gf)
+      || ((b.gd ?? 0) - (a.gd ?? 0)) || ((b.gf ?? 0) - (a.gf ?? 0))
+      || ((a._sr ?? 1e9) - (b._sr ?? 1e9)) || a.name.localeCompare(b.name);
+  });
+  rows.forEach((r, i) => { r.rank = i + 1; });
+  return rows;
+}
+
 // Build a league table from raw match results (used until the official table is published)
 function tableFromEvents(json) {
   const events = json?.events || [];
@@ -934,10 +975,9 @@ function tableFromEvents(json) {
     else { home.points += 1; away.points += 1; home.d = (home.d || 0) + 1; away.d = (away.d || 0) + 1; }
   }
   const rows = [...teams.values()]
-    .sort((a, b) => b.points - a.points || (b.gf - b.ga) - (a.gf - a.ga) || b.gf - a.gf || a.name.localeCompare(b.name))
-    .map((t, i) => ({ name: t.name, logo: t.logo, rank: i + 1, points: t.points, played: t.played,
-                      w: t.w || 0, d: t.d || 0, l: t.l || 0, gd: t.gf - t.ga }));
-  return rows;
+    .map((t) => ({ name: t.name, logo: t.logo, rank: 0, points: t.points, played: t.played,
+                   w: t.w || 0, d: t.d || 0, l: t.l || 0, gd: t.gf - t.ga, gf: t.gf }));
+  return rankRows(rows, events);
 }
 
 // Last-resort bundled snapshot for Liga Portugal 2: used only when the live feed
@@ -994,22 +1034,88 @@ async function tsdbFetch(url) {
 }
 
 
-// TheSportsDB enters fresh results into the "recent" feed before the season feed
-// catches up — union both so brand-new games aren\'t missing from tables/fixtures.
-async function tsdbSeasonEvents(id) {
-  const [season, recent] = await Promise.all([
-    tsdbFetch(`https://www.thesportsdb.com/api/v1/json/123/eventsseason.php?id=${id}&s=${SEASON.tsdb}`).catch(() => null),
-    tsdbFetch(`https://www.thesportsdb.com/api/v1/json/123/eventspastleague.php?id=${id}`).catch(() => null),
-  ]);
-  const out = [];
-  const seen = new Set();
-  for (const ev of [...(season?.events || []), ...(recent?.events || [])]) {
-    const k = ev.idEvent || `${ev.strHomeTeam}|${ev.strAwayTeam}|${ev.dateEvent}`;
-    if (seen.has(k)) continue;
-    seen.add(k);
-    out.push(ev);
+
+// Wikipedia league-table parser: editor-maintained tables are complete within
+// hours of matches, and the MediaWiki API allows browser calls (origin=*).
+function parseWikiTable(json) {
+  const html = json?.parse?.text?.["*"];
+  if (!html) return [];
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  for (const tbl of doc.querySelectorAll("table")) {
+    const trs = [...tbl.querySelectorAll("tr")];
+    if (trs.length < 10) continue;
+    const heads = [...(trs[0]?.cells || [])].map(c => c.textContent.trim().toLowerCase());
+    const col = (h) => heads.indexOf(h);
+    if (col("pld") < 0 || col("pts") < 0 || col("w") < 0 || col("team") < 0) continue;
+    const num = (s) => { const v = parseInt(String(s).replace(/\u2212/g, "-").replace(/\[.*?\]/g, ""), 10); return isNaN(v) ? 0 : v; };
+    const rows = [];
+    for (const tr of trs.slice(1)) {
+      const cells = [...tr.cells];
+      if (cells.length < 6) continue;
+      const name = (cells[col("team")]?.textContent || "")
+        .replace(/\[.*?\]/g, "").replace(/\s*\((C|R|P|Q|O)\)\s*$/, "").trim();
+      if (!name) continue;
+      const pts = cells[col("pts")], pld = cells[col("pld")];
+      if (!pts || !pld) continue;
+      rows.push({ name, logo: null, rank: rows.length + 1,
+        points: num(pts.textContent), played: num(pld.textContent),
+        w: num(cells[col("w")]?.textContent), d: num(cells[col("d")]?.textContent),
+        l: num(cells[col("l")]?.textContent), gd: col("gd") >= 0 ? num(cells[col("gd")]?.textContent) : null,
+        gf: col("gf") >= 0 ? num(cells[col("gf")]?.textContent) : null });
+    }
+    if (rows.length >= 14) return rows;               // a real, complete table
   }
-  return { events: out };
+  return [];
+}
+
+// TheSportsDB's event feeds disagree with each other: the season feed lags new
+// rounds by days, the "recent" feed only holds the latest entry or two, and only
+// the per-round feed reliably carries a full matchday. Union season + recent +
+// the newest rounds, then remember every completed game in localStorage so a
+// result never disappears from our tables once any feed has shown it to us
+// (crowd-sourced entries come and go).
+async function tsdbSeasonEvents(id) {
+  const base = "https://www.thesportsdb.com/api/v1/json/123";
+  const [season, recent] = await Promise.all([
+    tsdbFetch(`${base}/eventsseason.php?id=${id}&s=${SEASON.tsdb}`).catch(() => null),
+    tsdbFetch(`${base}/eventspastleague.php?id=${id}`).catch(() => null),
+  ]);
+  // a league pairing (home vs away) happens once per season — a stable identity
+  // that survives date changes and crowd re-entries under a fresh idEvent
+  const keyOf = (ev) => `${ev.strHomeTeam}|${ev.strAwayTeam}`;
+  const scored = (ev) => !isNaN(parseInt(ev.intHomeScore, 10)) && !isNaN(parseInt(ev.intAwayScore, 10));
+  const byKey = new Map();
+  const add = (ev) => {
+    if (!ev || !ev.strHomeTeam || !ev.strAwayTeam) return;
+    const prev = byKey.get(keyOf(ev));
+    // fresher feeds are added later — let them win, unless it would erase a score
+    if (!prev || scored(ev) || !scored(prev)) byKey.set(keyOf(ev), ev);
+  };
+  for (const ev of [...(season?.events || []), ...(recent?.events || [])]) add(ev);
+  // fetch the newest round(s) directly — the only feed with prompt full matchdays
+  let maxR = 0;
+  for (const ev of byKey.values()) { const r = parseInt(ev.intRound, 10); if (!isNaN(r) && r > maxR) maxR = r; }
+  for (let r = Math.max(maxR, 1), extra = 0; extra < 3; r++, extra++) {
+    let evs = [];
+    try { evs = (await tsdbFetch(`${base}/eventsround.php?id=${id}&r=${r}&s=${SEASON.tsdb}`))?.events || []; } catch (e) {}
+    evs.forEach(add);
+    if (r > maxR && !evs.length) break;    // walked past the newest round on the feed
+  }
+  // persistent memory of completed games (feeds win; memory only fills gaps)
+  try {
+    const sk = `loEvts.${id}.${SEASON.tsdb}.v1`;
+    const stored = JSON.parse(localStorage.getItem(sk) || "{}");
+    for (const [k, ev] of Object.entries(stored)) if (!byKey.has(k)) byKey.set(k, ev);
+    const keep = {};
+    for (const [k, ev] of byKey) if (scored(ev)) keep[k] = {
+      idEvent: ev.idEvent, strHomeTeam: ev.strHomeTeam, strAwayTeam: ev.strAwayTeam,
+      dateEvent: ev.dateEvent, strTime: ev.strTime, strTimestamp: ev.strTimestamp, intRound: ev.intRound,
+      intHomeScore: ev.intHomeScore, intAwayScore: ev.intAwayScore, strStatus: ev.strStatus,
+      strHomeTeamBadge: ev.strHomeTeamBadge, strAwayTeamBadge: ev.strAwayTeamBadge,
+    };
+    localStorage.setItem(sk, JSON.stringify(keep));
+  } catch (e) {}
+  return { events: [...byKey.values()] };
 }
 
 async function loadLeague(key) {
@@ -1021,6 +1127,44 @@ async function loadLeague(key) {
     return rows;
   } else {
     const id = cfg.source.tsdb;
+    // Wikipedia first — the most complete free source for this league
+    try {
+      const [wy0, wy1] = SEASON.tsdb.split("-");
+      const wtitle = `${wy0}\u2013${wy1.slice(2)} ${key}`;
+      const wjson = await tsdbFetch(`https://en.wikipedia.org/w/api.php?action=parse&page=${encodeURIComponent(wtitle)}&prop=text&format=json&redirects=1&origin=*`);
+      const wrows = parseWikiTable(wjson);
+      state.wikiDebug = !wjson ? "empty response"
+        : wjson.error ? `api error: ${wjson.error.code || "?"}`
+        : !wjson.parse?.text?.["*"] ? "no article html"
+        : `article ok, parsed ${wrows.length} table rows`;
+      if (wrows.length >= 14) {
+        try {   // borrow crests from the TSDB events (fixtures reuse this same request),
+                // and overlay any results newer than Wikipedia's table: editors update
+                // the wiki within hours, but the events feed can be ahead by a matchday.
+          const evJson = await tsdbSeasonEvents(id);
+          const evRows = tableFromEvents(evJson);
+          const updated = [];
+          for (const wr of wrows) {
+            const hit = matchTeam(evRows, wr.name);
+            if (!hit) continue;
+            if (hit.logo) wr.logo = hit.logo;
+            if (hit.played > wr.played) {   // events feed has seen more of the season for this team
+              updated.push(`${wr.name} ${wr.played}→${hit.played}gp`);
+              wr.points = hit.points; wr.played = hit.played;
+              wr.w = hit.w; wr.d = hit.d; wr.l = hit.l; wr.gd = hit.gd; wr.gf = hit.gf;
+            }
+          }
+          if (updated.length) {
+            rankRows(wrows, evJson.events);
+            state.wikiDebug += `, updated: ${updated.join(", ")}`;
+          } else {
+            const mx = evRows.reduce((m, r) => Math.max(m, r.played || 0), 0);
+            state.wikiDebug += `, no newer results (events feed: ${evRows.length} teams, max ${mx} played)`;
+          }
+        } catch (e) { state.wikiDebug += `, events overlay failed: ${e?.message || e}`; }
+        return wrows;
+      }
+    } catch (e) { state.wikiDebug = "fetch failed: " + (e?.message || e); }
     const tableUrl = (s) => `https://www.thesportsdb.com/api/v1/json/123/lookuptable.php?l=${id}&s=${s}`;
     let rows = [];
     let official = [];
@@ -1034,7 +1178,8 @@ async function loadLeague(key) {
       // results, then let the official rows (authoritative per team, when present)
       // override the computed ones: the events feed can be missing games too.
       try {
-        rows = tableFromEvents(await tsdbSeasonEvents(id));
+        const evJson = await tsdbSeasonEvents(id);
+        rows = tableFromEvents(evJson);
         if (rows.length && official.length) {
           for (const o of official) {
             const i = rows.findIndex(r => norm(r.name) === norm(o.name));
@@ -1046,8 +1191,7 @@ async function loadLeague(key) {
               rows[i] = { ...rows[i], ...better };
             } else rows.push(better);
           }
-          rows.sort((a, b) => b.points - a.points || (b.gd ?? 0) - (a.gd ?? 0) || a.name.localeCompare(b.name));
-          rows.forEach((r, i) => { r.rank = i + 1; });
+          rankRows(rows, evJson.events);
         }
         if (rows.length) state.notes.push(official.length
           ? `${key}: official table incomplete on the feed — standings merged with match results.`
@@ -2721,6 +2865,7 @@ function updateBanner() {
   const msgs = [];
   if (state.errors.length) msgs.push(`⚠️ Couldn't load: ${state.errors.join(", ")} — scores shown without those leagues. Try refresh.`);
   if (state.tsdbStale) msgs.push(`Liga Portugal 2's feed is down — showing its data from ${state.tsdbStale}. Everything else is live.`);
+  if (location.search.includes("debug") && state.wikiDebug) msgs.push(`🔧 LP2 Wikipedia: ${state.wikiDebug}`);
   if (state.liveOwnedCount) {
     msgs.push(state.useLive
       ? `<span class="live-text">⚽ Matches in play</span> — points and rankings include live scores as they stand, and the page refreshes itself every minute.`
